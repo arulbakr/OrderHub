@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
+using OrderHub.Api.Controllers;
 using OrderHub.Api.Data;
 using OrderHub.Api.Models;
 using OrderHub.Api.Repositories;
@@ -28,7 +29,19 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddMemoryCache();
 builder.Services.AddScoped<IRepository<Order>, OrderRepository>();
 builder.Services.AddScoped<OrderService>();
-builder.Services.AddTransient<NotificationService>();
+// C5 / C6: queued notifications sent by a background worker through a pooled HttpClient.
+builder.Services.Configure<NotificationOptions>(builder.Configuration.GetSection(NotificationOptions.Section));
+builder.Services.AddSingleton<NotificationQueue>();
+builder.Services.AddHostedService<NotificationWorker>();
+builder.Services.AddHttpClient(NotificationOptions.HttpClientName, (sp, client) =>
+{
+    var options = sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<NotificationOptions>>().Value;
+    client.Timeout = TimeSpan.FromSeconds(10);
+    if (!string.IsNullOrEmpty(options.ApiKey))
+    {
+        client.DefaultRequestHeaders.Add("X-Api-Key", options.ApiKey);
+    }
+});
 builder.Services.AddSingleton<TokenService>();
 builder.Services.AddSingleton<IPasswordHasher<User>, PasswordHasher<User>>();
 builder.Services.AddSingleton<IPasswordService, PasswordService>();
@@ -36,9 +49,10 @@ builder.Services.AddSingleton<LoginLockout>();
 builder.Services.Configure<AttachmentOptions>(builder.Configuration.GetSection(AttachmentOptions.Section));
 builder.Services.AddSingleton<AttachmentStorage>();
 
-// Reports are expensive, keep a single instance around
-builder.Services.AddSingleton(sp =>
-    new ReportService(sp.CreateScope().ServiceProvider.GetRequiredService<AppDbContext>()));
+// C1: scoped like the DbContext it uses. (The old singleton held one never-disposed DbContext
+// that every concurrent request shared.)
+builder.Services.AddScoped<ReportService>();
+builder.Services.Configure<ReportingOptions>(builder.Configuration.GetSection(ReportingOptions.Section));
 
 // S15: only origins listed in configuration may call the API from a browser.
 var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>();
@@ -111,6 +125,13 @@ builder.Services.AddRateLimiter(options =>
             }));
 });
 
+// C1: fail at startup if a singleton ever captures a scoped service again.
+builder.Host.UseDefaultServiceProvider(o =>
+{
+    o.ValidateScopes = true;
+    o.ValidateOnBuild = true;
+});
+
 var app = builder.Build();
 
 if (usingEphemeralKey)
@@ -122,7 +143,7 @@ using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
     db.Database.EnsureCreated();
-    SeedData.Initialize(db, scope.ServiceProvider.GetRequiredService<IPasswordService>());
+    SeedData.Initialize(db, scope.ServiceProvider.GetRequiredService<IPasswordService>(), TimeProvider.System);
 }
 
 // S16: stack traces only in development; ProblemDetails elsewhere.

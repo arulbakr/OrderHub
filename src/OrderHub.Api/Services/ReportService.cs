@@ -4,6 +4,7 @@ using OrderHub.Api.Models;
 
 namespace OrderHub.Api.Services;
 
+// C1: registered as scoped, so every request gets its own DbContext.
 public class ReportService
 {
     private readonly AppDbContext _db;
@@ -13,45 +14,36 @@ public class ReportService
         _db = db;
     }
 
-    public SalesReport GetDailySales(DateTime date)
+    // C10: cancelled orders are not sales, so they are left out of the count, revenue and units.
+    // Pending orders still count, as before; whether they should is a business decision.
+    // C11: CreatedAt is stored in UTC. The report's "day" is a calendar day in the given time zone,
+    // turned into a UTC range so the filter runs in SQL.
+    public async Task<SalesReport> GetDailySalesAsync(DateOnly date, TimeZoneInfo timeZone, CancellationToken ct = default)
     {
-        var orders = _db.Orders
-            .Include(o => o.Items)
-            .ThenInclude(i => i.Product)
-            .ToList()
-            .Where(o => o.CreatedAt.Date == date.Date)
-            .ToList();
+        var startUtc = TimeZoneInfo.ConvertTimeToUtc(date.ToDateTime(TimeOnly.MinValue), timeZone);
+        var endUtc = TimeZoneInfo.ConvertTimeToUtc(date.AddDays(1).ToDateTime(TimeOnly.MinValue), timeZone);
 
-        var report = new SalesReport
+        var orders = _db.Orders.AsNoTracking()
+            .Where(o => o.CreatedAt >= startUtc && o.CreatedAt < endUtc && o.Status != OrderStatuses.Cancelled);
+
+        var totals = await orders.Select(o => o.Total).ToListAsync(ct);
+
+        var units = await orders
+            .SelectMany(o => o.Items)
+            .GroupBy(i => i.Product!.Name)
+            .Select(g => new { Name = g.Key, Units = g.Sum(i => i.Quantity) })
+            .ToDictionaryAsync(x => x.Name, x => x.Units, ct);
+
+        return new SalesReport
         {
-            Date = date.Date,
-            OrderCount = orders.Count,
-            Revenue = orders.Sum(o => o.Total)
+            Date = date,
+            TimeZone = timeZone.Id,
+            OrderCount = totals.Count,
+            Revenue = totals.Sum(),
+            UnitsByProduct = units
         };
-
-        foreach (var order in orders)
-        {
-            foreach (var item in order.Items)
-            {
-                if (item.Product != null)
-                {
-                    if (report.UnitsByProduct.ContainsKey(item.Product.Name))
-                    {
-                        report.UnitsByProduct[item.Product.Name] += item.Quantity;
-                    }
-                    else
-                    {
-                        report.UnitsByProduct[item.Product.Name] = item.Quantity;
-                    }
-                }
-            }
-        }
-
-        return report;
     }
 
-    public bool HasPendingOrders()
-    {
-        return _db.Orders.Where(o => o.Status == "Pending").Count() > 0;
-    }
+    public Task<bool> HasPendingOrdersAsync(CancellationToken ct = default) =>
+        _db.Orders.AnyAsync(o => o.Status == OrderStatuses.Pending, ct);
 }

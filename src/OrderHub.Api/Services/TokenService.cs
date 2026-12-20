@@ -43,7 +43,7 @@ public class TokenService
                 new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()),
                 new Claim(ClaimTypes.Email, user.Email),
                 new Claim(ClaimTypes.Role, user.Role),
-                new Claim("tier", user.Tier)
+                new Claim("tier", user.Tier.ToString())
             }),
             Issuer = _options.Issuer,
             Audience = _options.Audience,

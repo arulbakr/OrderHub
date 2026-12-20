@@ -13,20 +13,22 @@ namespace OrderHub.Api.Controllers;
 [Authorize]
 public class OrdersController : ControllerBase
 {
-    private static int _orderCounter = 1000;
-
     private readonly AppDbContext _db;
-    private readonly NotificationService _notifications;
+    private readonly NotificationQueue _notifications;
     private readonly OrderService _orderService;
     private readonly AttachmentStorage _attachments;
+    private readonly TimeProvider _time;
+    private readonly ILogger<OrdersController> _logger;
 
-    public OrdersController(AppDbContext db, NotificationService notifications, OrderService orderService,
-        AttachmentStorage attachments)
+    public OrdersController(AppDbContext db, NotificationQueue notifications, OrderService orderService,
+        AttachmentStorage attachments, TimeProvider time, ILogger<OrdersController> logger)
     {
         _db = db;
         _notifications = notifications;
         _orderService = orderService;
         _attachments = attachments;
+        _time = time;
+        _logger = logger;
     }
 
     private int CurrentUserId => int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
@@ -116,9 +118,11 @@ public class OrdersController : ControllerBase
         }
 
         var productIds = request.Items.Select(i => i.ProductId).ToList();
-        var products = await _db.Products.Where(p => productIds.Contains(p.Id)).ToDictionaryAsync(p => p.Id, ct);
+        var products = await _db.Products.AsNoTracking()
+            .Where(p => productIds.Contains(p.Id))
+            .ToDictionaryAsync(p => p.Id, ct);
 
-        // Validate every line before changing any stock.
+        // Validate every line before changing anything.
         foreach (var item in request.Items)
         {
             if (!products.TryGetValue(item.ProductId, out var product))
@@ -131,51 +135,58 @@ public class OrdersController : ControllerBase
             }
         }
 
-        var order = new Order
-        {
-            OrderNumber = "ORD-" + Interlocked.Increment(ref _orderCounter),
-            UserId = user.Id,
-            Status = OrderStatuses.Pending,
-            CreatedAt = DateTime.Now
-        };
+        // S5: catalogue prices. C12/C13: discount rounded to cents, per tier.
+        var subtotal = request.Items.Sum(i => products[i.ProductId].Price * i.Quantity);
+        var total = DiscountCalculator.Total(user.Tier, subtotal);
 
-        decimal subtotal = 0;
+        // C2: stock and order are written in one transaction; any failure rolls all of it back.
+        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+
         foreach (var item in request.Items)
         {
-            var product = products[item.ProductId];
-            product.Stock -= item.Quantity;
-            // S5: the unit price always comes from the catalogue, never from the request.
-            order.Items.Add(new OrderItem
+            // C3: a conditional update, so two concurrent orders cannot both take the last units.
+            var reserved = await _db.Products
+                .Where(p => p.Id == item.ProductId && p.Stock >= item.Quantity)
+                .ExecuteUpdateAsync(s => s.SetProperty(p => p.Stock, p => p.Stock - item.Quantity), ct);
+
+            if (reserved == 0)
             {
-                ProductId = product.Id,
-                Quantity = item.Quantity,
-                UnitPrice = product.Price
-            });
-            subtotal += product.Price * item.Quantity;
+                await tx.RollbackAsync(ct);
+                return ValidationProblem($"Insufficient stock for {products[item.ProductId].Name}.");
+            }
         }
 
-        decimal discount = 0;
-        switch (user.Tier)
+        var order = new Order
         {
-            case "Gold":
-                discount = subtotal * 0.15m;
-                break;
-            case "Silver":
-                discount = subtotal * 0.10m;
-                break;
-            case "Standard":
-                if (subtotal > 500)
-                {
-                    discount = 25;
-                }
-                break;
-        }
+            // C4: placeholder until the database assigns the ID (the unique index rejects duplicates).
+            OrderNumber = "NEW-" + Guid.NewGuid().ToString("N"),
+            UserId = user.Id,
+            Status = OrderStatuses.Pending,
+            Total = total,
+            // C11: UTC.
+            CreatedAt = _time.GetUtcNow().UtcDateTime,
+            Items = request.Items.Select(i => new OrderItem
+            {
+                ProductId = i.ProductId,
+                Quantity = i.Quantity,
+                UnitPrice = products[i.ProductId].Price
+            }).ToList()
+        };
 
-        order.Total = subtotal - discount;
         _db.Orders.Add(order);
-        await _db.SaveChangesAsync(ct); // stock and order saved together
+        await _db.SaveChangesAsync(ct);
 
-        _notifications.SendOrderConfirmation(user.Email, order.OrderNumber);
+        // C4: the number comes from the database identity: unique, survives restarts, safe across instances.
+        order.OrderNumber = $"ORD-{order.Id:D6}";
+        await _db.SaveChangesAsync(ct);
+
+        await tx.CommitAsync(ct);
+
+        // C5: queued for the background sender; never blocks or fails the request.
+        if (!_notifications.TryEnqueue(new OrderConfirmation(user.Email, order.OrderNumber)))
+        {
+            _logger.LogError("Notification queue is full; confirmation for {OrderNumber} was not queued", order.OrderNumber);
+        }
 
         var dto = new OrderDetailDto(order.Id, order.OrderNumber, order.UserId, order.Status, order.Total,
             order.CreatedAt, false,

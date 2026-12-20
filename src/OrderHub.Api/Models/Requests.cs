@@ -62,7 +62,8 @@ public class UpdatePriceRequest
 
 public class SalesReport
 {
-    public DateTime Date { get; set; }
+    public DateOnly Date { get; set; }
+    public string TimeZone { get; set; } = "UTC";
     public int OrderCount { get; set; }
     public decimal Revenue { get; set; }
     public Dictionary<string, int> UnitsByProduct { get; set; } = new();

@@ -1,12 +1,20 @@
 namespace OrderHub.Api.Models;
 
+// C13: a closed set of tiers instead of free-form strings. Stored as text in the database.
+public enum CustomerTier
+{
+    Standard,
+    Silver,
+    Gold
+}
+
 public class User
 {
     public int Id { get; set; }
     public string Email { get; set; } = string.Empty;
     public string PasswordHash { get; set; } = string.Empty;
     public string Role { get; set; } = "Customer";
-    public string Tier { get; set; } = "Standard";
+    public CustomerTier Tier { get; set; } = CustomerTier.Standard;
     public DateTime CreatedAt { get; set; }
     public List<Order> Orders { get; set; } = new();
 }

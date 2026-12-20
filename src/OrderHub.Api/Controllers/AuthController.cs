@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.Sqlite;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using OrderHub.Api.Data;
@@ -45,13 +46,21 @@ public class AuthController : ControllerBase
         {
             Email = email,
             Role = Roles.Customer,
-            Tier = "Standard",
+            Tier = CustomerTier.Standard,
             CreatedAt = DateTime.UtcNow
         };
         user.PasswordHash = _passwords.Hash(user, request.Password);
 
         _db.Users.Add(user);
-        await _db.SaveChangesAsync(ct);
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException ex) when (ex.InnerException is SqliteException { SqliteErrorCode: 19 })
+        {
+            // C14: two registrations raced past the check above; the unique index caught the second.
+            return Problem(statusCode: StatusCodes.Status409Conflict, title: "Email already registered");
+        }
 
         _logger.LogInformation("Registered user {UserId}", user.Id);
 
@@ -92,19 +101,24 @@ public class AuthController : ControllerBase
             return Problem(statusCode: StatusCodes.Status401Unauthorized, title: "Invalid email or password");
         }
 
+        if (user is null)
+        {
+            return Problem(statusCode: StatusCodes.Status401Unauthorized, title: "Invalid email or password");
+        }
+
         _lockout.Reset(email);
 
         // S10: upgrade legacy MD5 (or outdated PBKDF2) hashes on a successful login.
         if (result == PasswordCheck.SuccessRehashNeeded)
         {
-            user!.PasswordHash = _passwords.Hash(user, request.Password);
+            user.PasswordHash = _passwords.Hash(user, request.Password);
             await _db.SaveChangesAsync(ct);
             _logger.LogInformation("Re-hashed password for user {UserId}", user.Id);
         }
 
-        var (token, expires) = _tokens.CreateToken(user!);
+        var (token, expires) = _tokens.CreateToken(user);
         // S12: the token itself is never logged.
-        _logger.LogInformation("User {UserId} logged in", user!.Id);
+        _logger.LogInformation("User {UserId} logged in", user.Id);
 
         return Ok(new LoginResponse(token, expires, UserDto.From(user)));
     }
