@@ -1,36 +1,27 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using OrderHub.Api.Data;
 using OrderHub.Api.Models;
+using OrderHub.Api.Services;
 
 namespace OrderHub.Api.Controllers;
 
-[ApiController]
 [Route("api/products")]
-public class ProductsController : ControllerBase
+public class ProductsController : ApiControllerBase
 {
-    private readonly AppDbContext _db;
+    private readonly ProductService _products;
 
-    public ProductsController(AppDbContext db)
+    public ProductsController(ProductService products)
     {
-        _db = db;
+        _products = products;
     }
 
     [HttpGet]
-    public IActionResult GetProducts()
-    {
-        return Ok(_db.Products.ToList());
-    }
+    public async Task<ActionResult<List<ProductDto>>> GetProducts(CancellationToken ct) =>
+        await _products.ListAsync(ct);
 
-    [HttpPut("{id}/price")]
-    [Authorize(Roles = Roles.Admin)] // S9: README says only admins may change prices
-    public IActionResult UpdatePrice(int id, [FromBody] UpdatePriceRequest request)
-    {
-        var product = _db.Products.Find(id);
-        if (product == null) return NotFound();
-
-        product.Price = request.Price;
-        _db.SaveChanges();
-        return Ok(product);
-    }
+    // Only admins may change catalogue prices.
+    [HttpPut("{id:int}/price")]
+    [Authorize(Roles = Roles.Admin)]
+    public async Task<ActionResult<ProductDto>> UpdatePrice(int id, [FromBody] UpdatePriceRequest request, CancellationToken ct) =>
+        await _products.UpdatePriceAsync(id, request.Price, ct) is { } product ? product : NotFound();
 }

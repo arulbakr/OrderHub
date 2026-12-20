@@ -4,7 +4,14 @@ using OrderHub.Api.Models;
 
 namespace OrderHub.Api.Services;
 
-// C1: registered as scoped, so every request gets its own DbContext.
+public class ReportingOptions
+{
+    public const string Section = "Reporting";
+
+    // The business time zone that defines a reporting "day" (IANA or Windows ID).
+    public string TimeZone { get; set; } = "UTC";
+}
+
 public class ReportService
 {
     private readonly AppDbContext _db;
@@ -14,9 +21,9 @@ public class ReportService
         _db = db;
     }
 
-    // C10: cancelled orders are not sales, so they are left out of the count, revenue and units.
-    // Pending orders still count, as before; whether they should is a business decision.
-    // C11: CreatedAt is stored in UTC. The report's "day" is a calendar day in the given time zone,
+    // Cancelled orders are not sales, so they are left out of the count, revenue and units.
+    // Pending orders still count; whether they should is a business decision.
+    // CreatedAt is stored in UTC. The report's "day" is a calendar day in the given time zone,
     // turned into a UTC range so the filter runs in SQL.
     public async Task<SalesReport> GetDailySalesAsync(DateOnly date, TimeZoneInfo timeZone, CancellationToken ct = default)
     {
@@ -24,7 +31,7 @@ public class ReportService
         var endUtc = TimeZoneInfo.ConvertTimeToUtc(date.AddDays(1).ToDateTime(TimeOnly.MinValue), timeZone);
 
         var orders = _db.Orders.AsNoTracking()
-            .Where(o => o.CreatedAt >= startUtc && o.CreatedAt < endUtc && o.Status != OrderStatuses.Cancelled);
+            .Where(o => o.CreatedAt >= startUtc && o.CreatedAt < endUtc && o.Status != OrderStatus.Cancelled);
 
         var totals = await orders.Select(o => o.Total).ToListAsync(ct);
 
@@ -45,5 +52,5 @@ public class ReportService
     }
 
     public Task<bool> HasPendingOrdersAsync(CancellationToken ct = default) =>
-        _db.Orders.AnyAsync(o => o.Status == OrderStatuses.Pending, ct);
+        _db.Orders.AnyAsync(o => o.Status == OrderStatus.Pending, ct);
 }

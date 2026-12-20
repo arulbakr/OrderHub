@@ -12,9 +12,8 @@ public class JwtOptions
 
     public string Issuer { get; set; } = string.Empty;
     public string Audience { get; set; } = string.Empty;
-    // S14: never stored in appsettings.json. Comes from User Secrets, an environment variable or a vault.
+    // Never in appsettings.json: User Secrets, an environment variable or a vault.
     public string Key { get; set; } = string.Empty;
-    // S13: short-lived access tokens.
     public int ExpiryMinutes { get; set; } = 60;
 }
 

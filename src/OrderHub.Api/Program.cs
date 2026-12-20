@@ -5,69 +5,91 @@ using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
-using OrderHub.Api.Controllers;
 using OrderHub.Api.Data;
 using OrderHub.Api.Models;
-using OrderHub.Api.Repositories;
 using OrderHub.Api.Services;
 using Scalar.AspNetCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
-builder.Services.AddControllers().AddJsonOptions(o =>
+// Fail at startup if a singleton ever captures a scoped service such as the DbContext.
+builder.Host.UseDefaultServiceProvider(o =>
 {
-    o.JsonSerializerOptions.ReferenceHandler = ReferenceHandler.IgnoreCycles;
+    o.ValidateScopes = true;
+    o.ValidateOnBuild = true;
 });
+
+// ---- Web ----
+builder.Services.AddControllers().AddJsonOptions(o =>
+    o.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
+builder.Services.AddHealthChecks().AddCheck<DatabaseHealthCheck>("database");
 
+var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>();
+builder.Services.AddCors(options =>
+    options.AddDefaultPolicy(policy => policy
+        .WithOrigins(allowedOrigins)
+        .AllowAnyHeader()
+        .AllowAnyMethod()
+        .AllowCredentials()));
+
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy(RateLimitPolicies.Auth, httpContext =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+            _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+});
+
+// ---- Data ----
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseSqlite(builder.Configuration.GetConnectionString("Default")));
 
+// ---- Application services ----
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddMemoryCache();
-builder.Services.AddScoped<IRepository<Order>, OrderRepository>();
 builder.Services.AddScoped<OrderService>();
-// C5 / C6: queued notifications sent by a background worker through a pooled HttpClient.
+builder.Services.AddScoped<ProductService>();
+builder.Services.AddScoped<AuthService>();
+builder.Services.AddScoped<ReportService>();
+builder.Services.Configure<ReportingOptions>(builder.Configuration.GetSection(ReportingOptions.Section));
+
+builder.Services.AddOptions<DiscountOptions>()
+    .Bind(builder.Configuration.GetSection(DiscountOptions.Section))
+    .Validate(DiscountOptions.IsValid, "Every customer tier needs a valid discount rule under 'Discounts:Tiers'.")
+    .ValidateOnStart();
+builder.Services.AddSingleton<IDiscountPolicy, ConfiguredDiscountPolicy>();
+
+builder.Services.Configure<AttachmentOptions>(builder.Configuration.GetSection(AttachmentOptions.Section));
+builder.Services.AddSingleton<AttachmentStorage>();
+
+// Order confirmations: queued by requests, sent by a background worker through a pooled HttpClient.
 builder.Services.Configure<NotificationOptions>(builder.Configuration.GetSection(NotificationOptions.Section));
 builder.Services.AddSingleton<NotificationQueue>();
 builder.Services.AddHostedService<NotificationWorker>();
 builder.Services.AddHttpClient(NotificationOptions.HttpClientName, (sp, client) =>
 {
-    var options = sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<NotificationOptions>>().Value;
+    var options = sp.GetRequiredService<IOptions<NotificationOptions>>().Value;
     client.Timeout = TimeSpan.FromSeconds(10);
     if (!string.IsNullOrEmpty(options.ApiKey))
     {
         client.DefaultRequestHeaders.Add("X-Api-Key", options.ApiKey);
     }
 });
-builder.Services.AddSingleton<TokenService>();
+
+// ---- Authentication ----
 builder.Services.AddSingleton<IPasswordHasher<User>, PasswordHasher<User>>();
 builder.Services.AddSingleton<IPasswordService, PasswordService>();
 builder.Services.AddSingleton<LoginLockout>();
-builder.Services.Configure<AttachmentOptions>(builder.Configuration.GetSection(AttachmentOptions.Section));
-builder.Services.AddSingleton<AttachmentStorage>();
-
-// C1: scoped like the DbContext it uses. (The old singleton held one never-disposed DbContext
-// that every concurrent request shared.)
-builder.Services.AddScoped<ReportService>();
-builder.Services.Configure<ReportingOptions>(builder.Configuration.GetSection(ReportingOptions.Section));
-
-// S15: only origins listed in configuration may call the API from a browser.
-var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>();
-builder.Services.AddCors(options =>
-{
-    options.AddDefaultPolicy(policy =>
-        policy.WithOrigins(allowedOrigins)
-              .AllowAnyHeader()
-              .AllowAnyMethod()
-              .AllowCredentials());
-});
-
-// S14: the signing key is not in appsettings.json. Set it with User Secrets in development
-// (dotnet user-secrets set "Jwt:Key" "<32+ random bytes>") and an environment variable or vault elsewhere.
+builder.Services.AddSingleton<TokenService>();
 builder.Services.Configure<JwtOptions>(builder.Configuration.GetSection(JwtOptions.Section));
+
+// The signing key never lives in appsettings.json: User Secrets in development,
+// an environment variable or a vault elsewhere.
 var jwt = builder.Configuration.GetSection(JwtOptions.Section).Get<JwtOptions>() ?? new JwtOptions();
 var usingEphemeralKey = false;
 if (string.IsNullOrWhiteSpace(jwt.Key))
@@ -94,7 +116,6 @@ builder.Services.AddSingleton(signingKey);
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
-        // S13: validate issuer, audience and lifetime, with a small clock skew.
         options.TokenValidationParameters = new TokenValidationParameters
         {
             ValidateIssuer = true,
@@ -110,28 +131,6 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     });
 builder.Services.AddAuthorization();
 
-// S19: limit login and registration attempts per client IP.
-builder.Services.AddRateLimiter(options =>
-{
-    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-    options.AddPolicy(RateLimitPolicies.Auth, httpContext =>
-        RateLimitPartition.GetFixedWindowLimiter(
-            httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown",
-            _ => new FixedWindowRateLimiterOptions
-            {
-                PermitLimit = 10,
-                Window = TimeSpan.FromMinutes(1),
-                QueueLimit = 0
-            }));
-});
-
-// C1: fail at startup if a singleton ever captures a scoped service again.
-builder.Host.UseDefaultServiceProvider(o =>
-{
-    o.ValidateScopes = true;
-    o.ValidateOnBuild = true;
-});
-
 var app = builder.Build();
 
 if (usingEphemeralKey)
@@ -143,10 +142,14 @@ using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
     db.Database.EnsureCreated();
-    SeedData.Initialize(db, scope.ServiceProvider.GetRequiredService<IPasswordService>(), TimeProvider.System);
+
+    // Demo accounts with well-known passwords must never reach a real environment.
+    if (app.Environment.IsDevelopment())
+    {
+        SeedData.Initialize(db, scope.ServiceProvider.GetRequiredService<IPasswordService>(), TimeProvider.System);
+    }
 }
 
-// S16: stack traces only in development; ProblemDetails elsewhere.
 if (app.Environment.IsDevelopment())
 {
     app.UseDeveloperExceptionPage();
@@ -162,11 +165,11 @@ app.MapScalarApiReference();
 app.UseRouting();
 app.UseCors();
 app.UseRateLimiter();
-// S2: authentication must run before authorization, or every [Authorize] endpoint returns 401.
-app.UseAuthentication();
+app.UseAuthentication(); // must run before authorization
 app.UseAuthorization();
 
 app.MapControllers();
+app.MapHealthChecks("/health");
 
 app.Run();
 

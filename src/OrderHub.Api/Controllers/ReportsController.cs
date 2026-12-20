@@ -6,18 +6,9 @@ using OrderHub.Api.Services;
 
 namespace OrderHub.Api.Controllers;
 
-public class ReportingOptions
-{
-    public const string Section = "Reporting";
-
-    // C11: the business time zone that defines a reporting "day" (IANA or Windows ID).
-    public string TimeZone { get; set; } = "UTC";
-}
-
-[ApiController]
 [Route("api/reports")]
 [Authorize(Roles = Roles.Admin)]
-public class ReportsController : ControllerBase
+public class ReportsController : ApiControllerBase
 {
     private readonly ReportService _reports;
     private readonly TimeProvider _time;

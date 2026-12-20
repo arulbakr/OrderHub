@@ -1,6 +1,5 @@
 namespace OrderHub.Api.Models;
 
-// C13: a closed set of tiers instead of free-form strings. Stored as text in the database.
 public enum CustomerTier
 {
     Standard,
@@ -8,12 +7,32 @@ public enum CustomerTier
     Gold
 }
 
+public enum OrderStatus
+{
+    Pending,
+    Paid,
+    Shipped,
+    Cancelled
+}
+
+public static class OrderStatusRules
+{
+    // Pending -> Paid -> Shipped, and an unshipped order can be cancelled.
+    public static bool CanMove(OrderStatus from, OrderStatus to) => (from, to) switch
+    {
+        (OrderStatus.Pending, OrderStatus.Paid) => true,
+        (OrderStatus.Paid, OrderStatus.Shipped) => true,
+        (OrderStatus.Pending or OrderStatus.Paid, OrderStatus.Cancelled) => true,
+        _ => false
+    };
+}
+
 public class User
 {
     public int Id { get; set; }
     public string Email { get; set; } = string.Empty;
     public string PasswordHash { get; set; } = string.Empty;
-    public string Role { get; set; } = "Customer";
+    public string Role { get; set; } = Roles.Customer;
     public CustomerTier Tier { get; set; } = CustomerTier.Standard;
     public DateTime CreatedAt { get; set; }
     public List<Order> Orders { get; set; } = new();
@@ -33,7 +52,7 @@ public class Order
     public string OrderNumber { get; set; } = string.Empty;
     public int UserId { get; set; }
     public User? User { get; set; }
-    public string Status { get; set; } = "Pending";
+    public OrderStatus Status { get; set; } = OrderStatus.Pending;
     public decimal Total { get; set; }
     public DateTime CreatedAt { get; set; }
     public string? AttachmentPath { get; set; }
