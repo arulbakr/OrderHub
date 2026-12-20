@@ -1,6 +1,9 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Serialization;
+using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using OrderHub.Api.Data;
@@ -16,59 +19,131 @@ builder.Services.AddControllers().AddJsonOptions(o =>
     o.JsonSerializerOptions.ReferenceHandler = ReferenceHandler.IgnoreCycles;
 });
 builder.Services.AddOpenApi();
+builder.Services.AddProblemDetails();
 
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseSqlite(builder.Configuration.GetConnectionString("Default")));
 
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddMemoryCache();
 builder.Services.AddScoped<IRepository<Order>, OrderRepository>();
 builder.Services.AddScoped<OrderService>();
 builder.Services.AddTransient<NotificationService>();
 builder.Services.AddSingleton<TokenService>();
+builder.Services.AddSingleton<IPasswordHasher<User>, PasswordHasher<User>>();
+builder.Services.AddSingleton<IPasswordService, PasswordService>();
+builder.Services.AddSingleton<LoginLockout>();
+builder.Services.Configure<AttachmentOptions>(builder.Configuration.GetSection(AttachmentOptions.Section));
+builder.Services.AddSingleton<AttachmentStorage>();
 
 // Reports are expensive, keep a single instance around
 builder.Services.AddSingleton(sp =>
     new ReportService(sp.CreateScope().ServiceProvider.GetRequiredService<AppDbContext>()));
 
+// S15: only origins listed in configuration may call the API from a browser.
+var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>();
 builder.Services.AddCors(options =>
 {
     options.AddDefaultPolicy(policy =>
-        policy.SetIsOriginAllowed(_ => true)
+        policy.WithOrigins(allowedOrigins)
               .AllowAnyHeader()
               .AllowAnyMethod()
               .AllowCredentials());
 });
 
-var jwtKey = builder.Configuration["Jwt:Key"]!;
+// S14: the signing key is not in appsettings.json. Set it with User Secrets in development
+// (dotnet user-secrets set "Jwt:Key" "<32+ random bytes>") and an environment variable or vault elsewhere.
+builder.Services.Configure<JwtOptions>(builder.Configuration.GetSection(JwtOptions.Section));
+var jwt = builder.Configuration.GetSection(JwtOptions.Section).Get<JwtOptions>() ?? new JwtOptions();
+var usingEphemeralKey = false;
+if (string.IsNullOrWhiteSpace(jwt.Key))
+{
+    if (!builder.Environment.IsDevelopment())
+    {
+        throw new InvalidOperationException("Jwt:Key is not configured. Set it through an environment variable or a secret store.");
+    }
+    // Development only: a random key per run, so tokens stop working after a restart.
+    jwt.Key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(48));
+    usingEphemeralKey = true;
+}
+if (Encoding.UTF8.GetByteCount(jwt.Key) < 32)
+{
+    throw new InvalidOperationException("Jwt:Key must be at least 32 bytes for HMAC-SHA256.");
+}
+if (string.IsNullOrWhiteSpace(jwt.Issuer) || string.IsNullOrWhiteSpace(jwt.Audience))
+{
+    throw new InvalidOperationException("Jwt:Issuer and Jwt:Audience must be configured.");
+}
+var signingKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwt.Key));
+builder.Services.AddSingleton(signingKey);
+
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
+        // S13: validate issuer, audience and lifetime, with a small clock skew.
         options.TokenValidationParameters = new TokenValidationParameters
         {
-            ValidateIssuer = false,
-            ValidateAudience = false,
-            ValidateLifetime = false,
+            ValidateIssuer = true,
+            ValidIssuer = jwt.Issuer,
+            ValidateAudience = true,
+            ValidAudience = jwt.Audience,
+            ValidateLifetime = true,
+            RequireExpirationTime = true,
+            ClockSkew = TimeSpan.FromMinutes(1),
             ValidateIssuerSigningKey = true,
-            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey))
+            IssuerSigningKey = signingKey
         };
     });
 builder.Services.AddAuthorization();
 
+// S19: limit login and registration attempts per client IP.
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy(RateLimitPolicies.Auth, httpContext =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 10,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0
+            }));
+});
+
 var app = builder.Build();
+
+if (usingEphemeralKey)
+{
+    app.Logger.LogWarning("Jwt:Key is not configured; using a random development key. Tokens will not survive a restart.");
+}
 
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
     db.Database.EnsureCreated();
-    SeedData.Initialize(db);
+    SeedData.Initialize(db, scope.ServiceProvider.GetRequiredService<IPasswordService>());
 }
 
-app.UseDeveloperExceptionPage();
+// S16: stack traces only in development; ProblemDetails elsewhere.
+if (app.Environment.IsDevelopment())
+{
+    app.UseDeveloperExceptionPage();
+}
+else
+{
+    app.UseExceptionHandler();
+}
+
 app.MapOpenApi();
 app.MapScalarApiReference();
 
+app.UseRouting();
 app.UseCors();
-app.UseAuthorization();
+app.UseRateLimiter();
+// S2: authentication must run before authorization, or every [Authorize] endpoint returns 401.
 app.UseAuthentication();
+app.UseAuthorization();
 
 app.MapControllers();
 

@@ -44,7 +44,5 @@ public class OrderRepository : IRepository<Order>
 
     public Task BulkInsertAsync(IEnumerable<Order> entities) => throw new NotImplementedException();
 
-    public async Task<int> ExecuteRawSqlAsync(string sql) => await _db.Database.ExecuteSqlRawAsync(sql);
-
     public Task ArchiveAsync(int id) => throw new NotImplementedException();
 }

@@ -9,6 +9,5 @@ public interface IRepository<T> where T : class
     Task UpdateAsync(T entity);
     Task DeleteAsync(int id);
     Task BulkInsertAsync(IEnumerable<T> entities);
-    Task<int> ExecuteRawSqlAsync(string sql);
     Task ArchiveAsync(int id);
 }

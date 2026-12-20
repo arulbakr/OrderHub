@@ -31,8 +31,8 @@ Content-Type: application/json
 
 {
   "items": [
-    { "productId": 1, "quantity": 1, "unitPrice": 149.00 },
-    { "productId": 2, "quantity": 2, "unitPrice": 59.90 }
+    { "productId": 1, "quantity": 1 },
+    { "productId": 2, "quantity": 2 }
   ]
 }
 

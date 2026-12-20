@@ -16,7 +16,12 @@ public class NotificationService
         try
         {
             var client = new HttpClient();
-            client.DefaultRequestHeaders.Add("X-Api-Key", _config["Notifications:ApiKey"]);
+            // S14: the API key comes from User Secrets or the environment, never appsettings.json.
+            var apiKey = _config["Notifications:ApiKey"];
+            if (!string.IsNullOrEmpty(apiKey))
+            {
+                client.DefaultRequestHeaders.Add("X-Api-Key", apiKey);
+            }
 
             var payload = new { to = email, subject = $"Order {orderNumber} confirmed" };
             var response = await client.PostAsJsonAsync(_config["Notifications:Url"], payload);

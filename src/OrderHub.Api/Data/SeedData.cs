@@ -5,13 +5,16 @@ namespace OrderHub.Api.Data;
 
 public static class SeedData
 {
-    public static void Initialize(AppDbContext db)
+    public static void Initialize(AppDbContext db, IPasswordService passwords)
     {
         if (db.Users.Any()) return;
 
-        var admin = new User { Email = "admin@orderhub.local", PasswordHash = PasswordHelper.Hash("Admin123!"), Role = "Admin", CreatedAt = DateTime.Now };
-        var alice = new User { Email = "alice@example.com", PasswordHash = PasswordHelper.Hash("Alice123!"), Tier = "Gold", CreatedAt = DateTime.Now };
-        var bob = new User { Email = "bob@example.com", PasswordHash = PasswordHelper.Hash("Bob123!"), Tier = "Standard", CreatedAt = DateTime.Now };
+        var admin = new User { Email = "admin@orderhub.local", Role = "Admin", CreatedAt = DateTime.Now };
+        var alice = new User { Email = "alice@example.com", Tier = "Gold", CreatedAt = DateTime.Now };
+        var bob = new User { Email = "bob@example.com", Tier = "Standard", CreatedAt = DateTime.Now };
+        admin.PasswordHash = passwords.Hash(admin, "Admin123!");
+        alice.PasswordHash = passwords.Hash(alice, "Alice123!");
+        bob.PasswordHash = passwords.Hash(bob, "Bob123!");
         db.Users.AddRange(admin, alice, bob);
 
         var keyboard = new Product { Name = "Mechanical Keyboard", Price = 149.00m, Stock = 40 };

@@ -18,107 +18,144 @@ public class OrdersController : ControllerBase
     private readonly AppDbContext _db;
     private readonly NotificationService _notifications;
     private readonly OrderService _orderService;
-    private readonly ILogger<OrdersController> _logger;
+    private readonly AttachmentStorage _attachments;
 
-    public OrdersController(AppDbContext db, NotificationService notifications, OrderService orderService, ILogger<OrdersController> logger)
+    public OrdersController(AppDbContext db, NotificationService notifications, OrderService orderService,
+        AttachmentStorage attachments)
     {
         _db = db;
         _notifications = notifications;
         _orderService = orderService;
-        _logger = logger;
+        _attachments = attachments;
     }
 
-    [HttpGet]
-    public async Task<IActionResult> GetOrders(string? status)
-    {
-        var orders = await _db.Orders.ToListAsync();
+    private int CurrentUserId => int.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
+    private bool IsAdmin => User.IsInRole(Roles.Admin);
 
+    // S3 / S4: the orders this caller may see. Customers see their own; admins see all.
+    private IQueryable<Order> VisibleOrders()
+    {
+        var orders = _db.Orders.AsNoTracking();
+        if (IsAdmin) return orders;
+        var userId = CurrentUserId;
+        return orders.Where(o => o.UserId == userId);
+    }
+
+    private static IQueryable<OrderSummaryDto> ToSummary(IQueryable<Order> orders) =>
+        orders.Select(o => new OrderSummaryDto(o.Id, o.OrderNumber, o.UserId, o.Status, o.Total, o.CreatedAt, o.Items.Count));
+
+    // S4 / S11: scoped to the caller and projected to a DTO, so no User entity or PasswordHash is returned.
+    [HttpGet]
+    public async Task<ActionResult<List<OrderSummaryDto>>> GetOrders(string? status, CancellationToken ct)
+    {
+        var orders = VisibleOrders();
         if (!string.IsNullOrEmpty(status))
         {
-            orders = orders.Where(o => o.Status == status).ToList();
+            orders = orders.Where(o => o.Status == status);
         }
 
-        foreach (var order in orders)
-        {
-            order.User = await _db.Users.FindAsync(order.UserId);
-            order.Items = await _db.OrderItems.Where(i => i.OrderId == order.Id).ToListAsync();
-            foreach (var item in order.Items)
-            {
-                item.Product = await _db.Products.FindAsync(item.ProductId);
-            }
-        }
-
-        return Ok(orders);
+        return await ToSummary(orders.OrderByDescending(o => o.CreatedAt)).ToListAsync(ct);
     }
 
-    [HttpGet("{id}")]
-    public IActionResult GetOrder(int id)
+    // S3: another customer's order returns 404, so IDs that exist are not revealed.
+    [HttpGet("{id:int}")]
+    public async Task<ActionResult<OrderDetailDto>> GetOrder(int id, CancellationToken ct)
     {
-        var order = _db.Orders
-            .Include(o => o.Items)
-            .ThenInclude(i => i.Product)
-            .FirstOrDefault(o => o.Id == id);
+        var order = await VisibleOrders()
+            .Where(o => o.Id == id)
+            .Select(o => new OrderDetailDto(
+                o.Id, o.OrderNumber, o.UserId, o.Status, o.Total, o.CreatedAt,
+                o.AttachmentPath != null,
+                o.Items.Select(i => new OrderItemDto(i.ProductId, i.Product!.Name, i.Quantity, i.UnitPrice)).ToList()))
+            .FirstOrDefaultAsync(ct);
 
-        if (order == null)
+        return order is null ? NotFound() : order;
+    }
+
+    [HttpGet("{id:int}/total")]
+    public async Task<IActionResult> GetOrderTotal(int id, CancellationToken ct)
+    {
+        // S3: check ownership before revealing anything about the order.
+        if (!await VisibleOrders().AnyAsync(o => o.Id == id, ct))
         {
-            return Ok(new { error = "Order not found" });
+            return NotFound();
         }
 
-        return Ok(order);
+        return Ok(new { total = await _orderService.GetOrderTotalAsync(id) });
     }
 
-    [HttpGet("{id}/total")]
-    public IActionResult GetOrderTotal(int id)
-    {
-        return Ok(new { total = _orderService.GetOrderTotal(id) });
-    }
-
+    // S1: LINQ with a parameterised LIKE instead of string-built SQL, and scoped to the caller.
     [HttpGet("search")]
-    public IActionResult Search(string term)
+    public async Task<ActionResult<List<OrderSummaryDto>>> Search([FromQuery] string term, CancellationToken ct)
     {
-        var orders = _db.Orders
-            .FromSqlRaw("SELECT * FROM Orders WHERE OrderNumber LIKE '%" + term + "%'")
-            .ToList();
+        if (string.IsNullOrWhiteSpace(term) || term.Length > 50)
+        {
+            return ValidationProblem("Search term must be 1 to 50 characters.");
+        }
 
-        return Ok(orders);
+        // Treat %, _ and \ in the term as literal characters, not wildcards.
+        var escaped = term.Replace(@"\", @"\\").Replace("%", @"\%").Replace("_", @"\_");
+        var orders = VisibleOrders().Where(o => EF.Functions.Like(o.OrderNumber, $"%{escaped}%", @"\"));
+
+        return await ToSummary(orders.OrderByDescending(o => o.CreatedAt)).ToListAsync(ct);
     }
 
     [HttpPost]
-    public IActionResult CreateOrder([FromBody] CreateOrderRequest request)
+    public async Task<ActionResult<OrderDetailDto>> CreateOrder([FromBody] CreateOrderRequest request, CancellationToken ct)
     {
-        var userId = int.Parse(User.FindFirst(ClaimTypes.NameIdentifier)!.Value);
-        var user = _db.Users.Find(userId);
+        // S6: one line per product.
+        if (request.Items.GroupBy(i => i.ProductId).Any(g => g.Count() > 1))
+        {
+            return ValidationProblem("Each product can appear only once in an order.");
+        }
+
+        var user = await _db.Users.FindAsync(new object[] { CurrentUserId }, ct);
+        if (user is null)
+        {
+            return Unauthorized();
+        }
+
+        var productIds = request.Items.Select(i => i.ProductId).ToList();
+        var products = await _db.Products.Where(p => productIds.Contains(p.Id)).ToDictionaryAsync(p => p.Id, ct);
+
+        // Validate every line before changing any stock.
+        foreach (var item in request.Items)
+        {
+            if (!products.TryGetValue(item.ProductId, out var product))
+            {
+                return ValidationProblem($"Product {item.ProductId} does not exist.");
+            }
+            if (product.Stock < item.Quantity)
+            {
+                return ValidationProblem($"Insufficient stock for {product.Name}.");
+            }
+        }
 
         var order = new Order
         {
-            OrderNumber = "ORD-" + (++_orderCounter),
-            UserId = userId,
-            Status = "Pending",
+            OrderNumber = "ORD-" + Interlocked.Increment(ref _orderCounter),
+            UserId = user.Id,
+            Status = OrderStatuses.Pending,
             CreatedAt = DateTime.Now
         };
 
         decimal subtotal = 0;
         foreach (var item in request.Items)
         {
-            var product = _db.Products.Find(item.ProductId);
-            if (product!.Stock < item.Quantity)
-            {
-                return Ok(new { error = $"Insufficient stock for {product.Name}" });
-            }
-
+            var product = products[item.ProductId];
             product.Stock -= item.Quantity;
+            // S5: the unit price always comes from the catalogue, never from the request.
             order.Items.Add(new OrderItem
             {
-                ProductId = item.ProductId,
+                ProductId = product.Id,
                 Quantity = item.Quantity,
-                UnitPrice = item.UnitPrice
+                UnitPrice = product.Price
             });
-            subtotal += item.UnitPrice * item.Quantity;
-            _db.SaveChanges();
+            subtotal += product.Price * item.Quantity;
         }
 
         decimal discount = 0;
-        switch (user!.Tier)
+        switch (user.Tier)
         {
             case "Gold":
                 discount = subtotal * 0.15m;
@@ -136,62 +173,86 @@ public class OrdersController : ControllerBase
 
         order.Total = subtotal - discount;
         _db.Orders.Add(order);
-        _db.SaveChanges();
+        await _db.SaveChangesAsync(ct); // stock and order saved together
 
         _notifications.SendOrderConfirmation(user.Email, order.OrderNumber);
 
-        return Ok(order);
+        var dto = new OrderDetailDto(order.Id, order.OrderNumber, order.UserId, order.Status, order.Total,
+            order.CreatedAt, false,
+            order.Items.Select(i => new OrderItemDto(i.ProductId, products[i.ProductId].Name, i.Quantity, i.UnitPrice)).ToList());
+
+        return CreatedAtAction(nameof(GetOrder), new { id = order.Id }, dto);
     }
 
-    [HttpPut("{id}")]
-    public IActionResult UpdateOrder(int id, [FromBody] Order updated)
+    // S8: the generic PUT that let a client set Total, Status and AttachmentPath is gone.
+    // Status changes are explicit commands that follow Pending -> Paid -> Shipped.
+    // Admin only: a customer must not be able to mark their own order as paid.
+    // (Cancel is README Feature 1 and is not added here.)
+    [HttpPost("{id:int}/pay")]
+    [Authorize(Roles = Roles.Admin)]
+    public Task<IActionResult> MarkPaid(int id, CancellationToken ct) =>
+        ChangeStatus(id, from: OrderStatuses.Pending, to: OrderStatuses.Paid, ct);
+
+    [HttpPost("{id:int}/ship")]
+    [Authorize(Roles = Roles.Admin)]
+    public Task<IActionResult> MarkShipped(int id, CancellationToken ct) =>
+        ChangeStatus(id, from: OrderStatuses.Paid, to: OrderStatuses.Shipped, ct);
+
+    private async Task<IActionResult> ChangeStatus(int id, string from, string to, CancellationToken ct)
     {
-        var order = _db.Orders.Find(id);
-        if (order == null)
+        var order = await _db.Orders.FindAsync(new object[] { id }, ct);
+        if (order is null)
+        {
+            return NotFound();
+        }
+        if (order.Status != from)
+        {
+            return Problem(statusCode: StatusCodes.Status409Conflict,
+                title: $"Cannot move an order from {order.Status} to {to}.");
+        }
+
+        order.Status = to;
+        await _db.SaveChangesAsync(ct);
+        return NoContent();
+    }
+
+    // S17: ownership check, size and type limits, a generated file name and storage outside the content root.
+    [HttpPost("{id:int}/attachment")]
+    [RequestSizeLimit(AttachmentStorage.MaxRequestBytes)]
+    [RequestFormLimits(MultipartBodyLengthLimit = AttachmentStorage.MaxRequestBytes)]
+    public async Task<ActionResult<AttachmentResponse>> UploadAttachment(int id, IFormFile file, CancellationToken ct)
+    {
+        var order = await _db.Orders.FindAsync(new object[] { id }, ct);
+        if (order is null || (!IsAdmin && order.UserId != CurrentUserId))
         {
             return NotFound();
         }
 
-        order.Status = updated.Status;
-        order.Total = updated.Total;
-        order.AttachmentPath = updated.AttachmentPath;
-        _db.SaveChanges();
+        var (fileName, error) = await _attachments.SaveAsync(file, ct);
+        if (error is not null)
+        {
+            return ValidationProblem(error);
+        }
 
-        return Ok(order);
+        // Only the generated name is stored; the server path is never returned.
+        order.AttachmentPath = fileName;
+        await _db.SaveChangesAsync(ct);
+
+        return Ok(new AttachmentResponse(fileName!, file.Length));
     }
 
-    [HttpPost("{id}/attachment")]
-    public async Task<IActionResult> UploadAttachment(int id, IFormFile file)
+    [HttpDelete("{id:int}")]
+    [Authorize(Roles = Roles.Admin)]
+    public async Task<IActionResult> DeleteOrder(int id, CancellationToken ct)
     {
-        Directory.CreateDirectory("uploads");
-        var path = Path.Combine("uploads", file.FileName);
-
-        using (var stream = new FileStream(path, FileMode.Create))
+        var order = await _db.Orders.FindAsync(new object[] { id }, ct);
+        if (order is null)
         {
-            await file.CopyToAsync(stream);
+            return NotFound();
         }
 
-        var order = _db.Orders.Find(id);
-        order!.AttachmentPath = path;
-        _db.SaveChanges();
-
-        return Ok(new { path });
-    }
-
-    [HttpDelete("{id}")]
-    [Authorize(Roles = "Admin")]
-    public IActionResult DeleteOrder(int id)
-    {
-        try
-        {
-            var order = _db.Orders.Find(id);
-            _db.Orders.Remove(order!);
-            _db.SaveChanges();
-        }
-        catch (Exception)
-        {
-        }
-
-        return Ok();
+        _db.Orders.Remove(order);
+        await _db.SaveChangesAsync(ct);
+        return NoContent();
     }
 }

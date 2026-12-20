@@ -31,6 +31,14 @@ OpenAPI document: http://localhost:5139/openapi/v1.json
 
 The database (`orderhub.db`) is created and seeded on first run. Delete the file to reset it.
 
+Secrets are not stored in `appsettings.json`. In Development the app makes a random JWT signing key on each run (tokens stop working after a restart). To keep a stable key, use User Secrets:
+
+```bash
+dotnet user-secrets set "Jwt:Key" "$(openssl rand -base64 48)" --project src/OrderHub.Api
+```
+
+Outside Development the app will not start without `Jwt:Key` (for example the `Jwt__Key` environment variable). Set `Notifications:ApiKey` the same way.
+
 ### Seeded accounts
 
 | Email | Password | Role | Tier |

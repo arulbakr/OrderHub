@@ -1,23 +1,40 @@
 using System.Security.Claims;
-using System.Text;
+using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 using OrderHub.Api.Models;
 
 namespace OrderHub.Api.Services;
 
+public class JwtOptions
+{
+    public const string Section = "Jwt";
+
+    public string Issuer { get; set; } = string.Empty;
+    public string Audience { get; set; } = string.Empty;
+    // S14: never stored in appsettings.json. Comes from User Secrets, an environment variable or a vault.
+    public string Key { get; set; } = string.Empty;
+    // S13: short-lived access tokens.
+    public int ExpiryMinutes { get; set; } = 60;
+}
+
 public class TokenService
 {
-    private readonly IConfiguration _config;
+    private readonly JwtOptions _options;
+    private readonly SymmetricSecurityKey _key;
+    private readonly TimeProvider _time;
 
-    public TokenService(IConfiguration config)
+    public TokenService(IOptions<JwtOptions> options, SymmetricSecurityKey key, TimeProvider time)
     {
-        _config = config;
+        _options = options.Value;
+        _key = key;
+        _time = time;
     }
 
-    public string CreateToken(User user)
+    public (string Token, DateTime ExpiresAtUtc) CreateToken(User user)
     {
-        var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(_config["Jwt:Key"]!));
+        var now = _time.GetUtcNow().UtcDateTime;
+        var expires = now.AddMinutes(_options.ExpiryMinutes);
 
         var descriptor = new SecurityTokenDescriptor
         {
@@ -28,10 +45,14 @@ public class TokenService
                 new Claim(ClaimTypes.Role, user.Role),
                 new Claim("tier", user.Tier)
             }),
-            Expires = DateTime.Now.AddDays(int.Parse(_config["Jwt:ExpiryDays"]!)),
-            SigningCredentials = new SigningCredentials(key, SecurityAlgorithms.HmacSha256)
+            Issuer = _options.Issuer,
+            Audience = _options.Audience,
+            IssuedAt = now,
+            NotBefore = now,
+            Expires = expires,
+            SigningCredentials = new SigningCredentials(_key, SecurityAlgorithms.HmacSha256)
         };
 
-        return new JsonWebTokenHandler().CreateToken(descriptor);
+        return (new JsonWebTokenHandler().CreateToken(descriptor), expires);
     }
 }

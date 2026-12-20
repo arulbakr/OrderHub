@@ -12,9 +12,9 @@ public class OrderService
         _repository = repository;
     }
 
-    public decimal GetOrderTotal(int orderId)
+    public async Task<decimal> GetOrderTotalAsync(int orderId)
     {
-        var order = _repository.GetByIdAsync(orderId).Result;
+        var order = await _repository.GetByIdAsync(orderId);
         if (order == null) return 0;
 
         decimal total = 0;

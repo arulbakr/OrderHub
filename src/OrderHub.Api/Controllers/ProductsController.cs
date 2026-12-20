@@ -23,7 +23,7 @@ public class ProductsController : ControllerBase
     }
 
     [HttpPut("{id}/price")]
-    [Authorize]
+    [Authorize(Roles = Roles.Admin)] // S9: README says only admins may change prices
     public IActionResult UpdatePrice(int id, [FromBody] UpdatePriceRequest request)
     {
         var product = _db.Products.Find(id);
